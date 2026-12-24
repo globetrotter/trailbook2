@@ -85,24 +85,29 @@ export function clusterStops(media: MediaItem[], previous: Stop[] = []): Stop[] 
   });
 }
 
-export function stopTimeRange(stop: Stop, media: MediaItem[]): string {
+export function stopTimeRange(
+  stop: Stop,
+  media: MediaItem[],
+  locale = "en",
+  unknown = "Time unknown",
+): string {
   const times = stop.mediaIds
     .map((id) => media.find((item) => item.id === id)?.takenAt)
     .filter((value): value is string => Boolean(value))
     .map((value) => Date.parse(value))
     .filter((value) => !Number.isNaN(value))
     .sort((a, b) => a - b);
-  if (!times.length) return "Time unknown";
+  if (!times.length) return unknown;
   const start = new Date(times[0]).toISOString();
   const end = new Date(times[times.length - 1]).toISOString();
   if (times.length === 1 || start === end) {
-    return new Intl.DateTimeFormat("en", {
+    return new Intl.DateTimeFormat(locale, {
       hour: "numeric",
       minute: "2-digit",
       timeZone: "UTC",
     }).format(new Date(times[0]));
   }
-  const fmt = new Intl.DateTimeFormat("en", {
+  const fmt = new Intl.DateTimeFormat(locale, {
     hour: "numeric",
     minute: "2-digit",
     timeZone: "UTC",

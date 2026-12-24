@@ -1,5 +1,7 @@
 import exifr from "exifr";
-import type { GpsSource, MediaItem, MediaKind } from "./types";
+import { renderJpeg, thumbProfile, workingProfile } from "./compress";
+import { copyFor } from "./i18n";
+import type { AlbumLanguage, GpsSource, MediaItem, MediaKind } from "./types";
 
 const PHOTO_TYPES = new Set([
   "image/jpeg",
@@ -11,12 +13,12 @@ const PHOTO_TYPES = new Set([
 ]);
 
 const VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+const HEIC_BRANDS = ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"];
 
-export function isHeic(file: File): boolean {
-  return (
-    /image\/hei[cf]/i.test(file.type) ||
-    /\.hei[cf]$/i.test(file.name)
-  );
+export const MAX_ALBUM_ITEMS = 1000;
+
+export function isHeicNameOrType(file: File): boolean {
+  return /image\/hei[cf]/i.test(file.type) || /\.hei[cf]$/i.test(file.name);
 }
 
 export function classifyFile(file: File): MediaKind | null {
@@ -29,10 +31,42 @@ export function classifyFile(file: File): MediaKind | null {
   return null;
 }
 
+async function fileBrandHead(file: Blob): Promise<string> {
+  const bytes = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+  if (bytes.length < 12) return "";
+  return String.fromCharCode(...bytes);
+}
+
+export async function fileLooksHeic(file: File): Promise<boolean> {
+  const head = await fileBrandHead(file);
+  if (head.slice(4, 8) === "ftyp" && HEIC_BRANDS.some((brand) => head.includes(brand))) {
+    return true;
+  }
+  if (head.startsWith("\xff\xd8") || head.startsWith("\x89PNG") || head.includes("WEBP")) {
+    return false;
+  }
+  return isHeicNameOrType(file);
+}
+
+export async function mediaKind(file: File): Promise<MediaKind | null> {
+  if (await fileLooksHeic(file)) return "photo";
+  return classifyFile(file);
+}
+
+async function decodeNativeJpeg(blob: Blob): Promise<Blob | null> {
+  try {
+    return await renderJpeg(blob, 4096, 0.92);
+  } catch {
+    return null;
+  }
+}
+
 async function convertHeic(file: File): Promise<Blob> {
-  const heic2any = (await import("heic2any")).default;
-  const converted = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.9 });
-  return Array.isArray(converted) ? converted[0] : converted;
+  const native = await decodeNativeJpeg(file);
+  if (native) return native;
+
+  const { heicTo } = await import("heic-to");
+  return heicTo({ blob: file, type: "image/jpeg", quality: 0.9 });
 }
 
 function asIso(value: unknown): string | null {
@@ -130,30 +164,41 @@ function captureVideoFrame(file: Blob): Promise<{ poster: Blob; duration: number
 export type ImportedMedia = {
   item: MediaItem;
   blob: Blob;
+  thumbBlob?: Blob;
   posterBlob?: Blob;
 };
 
 export async function importMediaFile(
   file: File,
+  photoCount = 1,
+  language: AlbumLanguage = "en",
   gpsOverride?: { lat: number; lon: number; source: GpsSource },
 ): Promise<ImportedMedia> {
-  const kind = classifyFile(file);
+  const copy = copyFor(language);
+  const heic = await fileLooksHeic(file);
+  const kind = heic ? "photo" : classifyFile(file);
   if (!kind) {
-    throw new Error(`${file.name} is not a supported photo or video`);
+    throw new Error(copy.unsupported(file.name));
   }
 
   const exif = await readExif(file);
   let displayBlob: Blob = file;
+  let thumbBlob: Blob | undefined;
   let mime = file.type || (kind === "video" ? "video/mp4" : "image/jpeg");
 
-  if (kind === "photo" && isHeic(file)) {
+  if (kind === "photo") {
     try {
-      displayBlob = await convertHeic(file);
+      const source = heic ? await convertHeic(file) : file;
+      const working = workingProfile(photoCount);
+      displayBlob = await renderJpeg(source, working.maxEdge, working.quality);
+      const thumb = thumbProfile();
+      thumbBlob = await renderJpeg(displayBlob, thumb.maxEdge, thumb.quality);
       mime = "image/jpeg";
     } catch {
-      throw new Error(
-        `${file.name} is HEIC/HEIF and could not be converted in this browser. Export it as JPEG and try again.`,
-      );
+      if (heic) {
+        throw new Error(copy.heicFailed(file.name));
+      }
+      throw new Error(copy.photoFailed(file.name));
     }
   }
 
@@ -176,12 +221,14 @@ export async function importMediaFile(
   const gpsSource: GpsSource | null =
     lat != null && lon != null ? (gpsOverride?.source ?? "exif") : null;
 
+  const displayUrl = URL.createObjectURL(displayBlob);
   const item: MediaItem = {
     id: crypto.randomUUID(),
     kind,
     name: file.name,
     mime,
-    previewUrl: URL.createObjectURL(displayBlob),
+    previewUrl: thumbBlob ? URL.createObjectURL(thumbBlob) : displayUrl,
+    displayUrl,
     posterUrl,
     takenAt: exif.takenAt ?? (file.lastModified ? new Date(file.lastModified).toISOString() : null),
     lat,
@@ -191,7 +238,7 @@ export async function importMediaFile(
     byteSize: displayBlob.size,
   };
 
-  return { item, blob: displayBlob, posterBlob };
+  return { item, blob: displayBlob, thumbBlob, posterBlob };
 }
 
 export async function fileFromUrl(url: string, name: string, type: string): Promise<File> {
@@ -199,4 +246,12 @@ export async function fileFromUrl(url: string, name: string, type: string): Prom
   if (!response.ok) throw new Error(`Could not load ${name}`);
   const blob = await response.blob();
   return new File([blob], name, { type: type || blob.type });
+}
+
+export function revokeMediaUrls(item: MediaItem) {
+  URL.revokeObjectURL(item.previewUrl);
+  if (item.displayUrl && item.displayUrl !== item.previewUrl) {
+    URL.revokeObjectURL(item.displayUrl);
+  }
+  if (item.posterUrl) URL.revokeObjectURL(item.posterUrl);
 }

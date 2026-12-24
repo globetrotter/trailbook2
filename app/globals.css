@@ -126,6 +126,26 @@ button, input, textarea {
   gap: 8px;
 }
 
+.language-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper-2);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 6px 10px 6px 14px;
+  font-size: 14px;
+}
+
+.language-picker select {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  padding: 4px 2px;
+}
+
 button {
   cursor: pointer;
 }
@@ -464,9 +484,10 @@ button {
   background: #7a2e1c;
   color: #fff8ee;
   padding: 10px 14px;
-  border-radius: 999px;
-  max-width: calc(100vw - 24px);
+  border-radius: 16px;
+  max-width: min(560px, calc(100vw - 24px));
   z-index: 30;
+  text-align: center;
 }
 
 .lightbox {

@@ -1,5 +1,12 @@
-import { blobToDataUrl, compressPhoto, VIDEO_EMBED_LIMIT } from "./compress";
+import {
+  blobToDataUrl,
+  compressPhoto,
+  estimatePhotoBytes,
+  exportProfile,
+  VIDEO_EMBED_LIMIT,
+} from "./compress";
 import { escapeHtml, slugify } from "./geo";
+import { copyFor } from "./i18n";
 import type { AlbumState, MediaItem } from "./types";
 
 export type ExportOptions = {
@@ -43,6 +50,7 @@ export async function packAlbum(
   const packed: PackedMedia[] = [];
   let bytes = 0;
   const total = album.media.length;
+  const profile = exportProfile(album.media.filter((item) => item.kind === "photo").length);
 
   for (let index = 0; index < album.media.length; index += 1) {
     const item = album.media[index];
@@ -50,7 +58,7 @@ export async function packAlbum(
     if (!blob) continue;
 
     if (item.kind === "photo") {
-      const compressed = await compressPhoto(blob);
+      const compressed = await compressPhoto(blob, profile);
       packed.push({
         id: item.id,
         kind: "photo",
@@ -64,7 +72,7 @@ export async function packAlbum(
       const posterBlob = posters.get(item.id);
       let poster = "";
       if (posterBlob) {
-        const compressed = await compressPhoto(posterBlob);
+        const compressed = await compressPhoto(posterBlob, profile);
         poster = compressed.dataUrl;
         bytes += poster.length;
       }
@@ -85,6 +93,9 @@ export async function packAlbum(
       });
     }
     onProgress?.(index + 1, total);
+    if (index % 8 === 7) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   return { media: packed, bytes };
@@ -96,13 +107,30 @@ export async function estimateExport(
   posters: Map<string, Blob>,
   options: ExportOptions,
 ): Promise<ExportEstimate> {
-  const packed = await packAlbum(album, blobs, posters, options);
-  const overhead = 220_000;
+  const photoCount = album.media.filter((item) => item.kind === "photo").length;
+  const profile = exportProfile(photoCount);
+  let bytes = 220_000;
+  for (const item of album.media) {
+    const blob = blobs.get(item.id);
+    if (!blob) continue;
+    if (item.kind === "photo") {
+      bytes += Math.round(estimatePhotoBytes(blob.size, profile) * 1.37);
+      continue;
+    }
+    const poster = posters.get(item.id);
+    if (poster) bytes += Math.round(estimatePhotoBytes(poster.size, profile) * 1.37);
+    if (options.includeVideos && blob.size <= VIDEO_EMBED_LIMIT) {
+      bytes += Math.round(blob.size * 1.37);
+    }
+  }
   return {
-    bytes: packed.bytes + overhead,
+    bytes,
     photoCount: album.media.filter((item) => item.kind === "photo").length,
     videoCount: album.media.filter((item) => item.kind === "video").length,
-    embeddedVideos: packed.media.filter((item) => item.kind === "video" && item.embedded).length,
+    embeddedVideos: album.media.filter((item) => {
+      const blob = blobs.get(item.id);
+      return item.kind === "video" && options.includeVideos && Boolean(blob && blob.size <= VIDEO_EMBED_LIMIT);
+    }).length,
   };
 }
 
@@ -113,12 +141,13 @@ export async function buildStandaloneHtml(
   options: ExportOptions,
   onProgress?: (label: string, done: number, total: number) => void,
 ): Promise<{ html: string; filename: string; bytes: number }> {
-  onProgress?.("Compressing photos", 0, album.media.length);
+  const copy = copyFor(album.language);
+  onProgress?.(copy.compressing, 0, album.media.length);
   const packed = await packAlbum(album, blobs, posters, options, (done, total) => {
-    onProgress?.("Compressing photos", done, total);
+    onProgress?.(copy.compressing, done, total);
   });
 
-  onProgress?.("Inlining the map", album.media.length, album.media.length);
+  onProgress?.(copy.inliningMap, album.media.length, album.media.length);
   const [leafletCss, leafletJs] = await Promise.all([
     fetchText("/vendor/leaflet/leaflet.css"),
     fetchText("/vendor/leaflet/leaflet.js"),
@@ -128,6 +157,13 @@ export async function buildStandaloneHtml(
   const payload = {
     title: album.title,
     subtitle: album.subtitle,
+    language: album.language,
+    copy: {
+      highlight: copy.highlightFallback,
+      noNotes: copy.noLocationNotes,
+      videoStill: copy.videoStill,
+      untitled: copy.untitled,
+    },
     stops: album.stops.map((stop, index) => ({
       id: stop.id,
       index: index + 1,
@@ -144,10 +180,10 @@ export async function buildStandaloneHtml(
   };
 
   const json = JSON.stringify(payload).replace(/</g, "\\u003c");
-  const title = escapeHtml(album.title || "Trailbook album");
+  const title = escapeHtml(album.title || copy.photoAlbum);
 
   const html = `<!DOCTYPE html>
-<html lang="en">
+<html lang="${album.language}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -157,20 +193,20 @@ export async function buildStandaloneHtml(
 </head>
 <body>
   <header class="top">
-    <p class="eyebrow">Trailbook album</p>
-    <p class="stamp">Travel journal</p>
+    <p class="eyebrow">${escapeHtml(copy.exportEyebrow)}</p>
+    <p class="stamp">${escapeHtml(copy.travelJournal)}</p>
     <h1 id="album-title"></h1>
     <p class="sub" id="album-sub"></p>
   </header>
-  <div id="map" role="application" aria-label="Trip map"></div>
-  <nav class="timeline" id="timeline" aria-label="Stops"></nav>
+  <div id="map" role="application" aria-label="${escapeHtml(copy.tripMap)}"></div>
+  <nav class="timeline" id="timeline" aria-label="${escapeHtml(copy.tripStops)}"></nav>
   <main class="story" id="story"></main>
-  <footer class="foot">Made with Trailbook</footer>
+  <footer class="foot">${escapeHtml(copy.madeWith)}</footer>
   <div class="lightbox" id="lightbox" hidden>
-    <button type="button" class="close" id="lightbox-close" aria-label="Close">Close</button>
-    <button type="button" class="nav prev" id="lightbox-prev" aria-label="Previous">‹</button>
+    <button type="button" class="close" id="lightbox-close" aria-label="${escapeHtml(copy.close)}">${escapeHtml(copy.close)}</button>
+    <button type="button" class="nav prev" id="lightbox-prev" aria-label="${escapeHtml(copy.previous)}">‹</button>
     <div class="lightbox-stage" id="lightbox-stage"></div>
-    <button type="button" class="nav next" id="lightbox-next" aria-label="Next">›</button>
+    <button type="button" class="nav next" id="lightbox-next" aria-label="${escapeHtml(copy.next)}">›</button>
   </div>
   <script>${safeScript(leafletJs)}</script>
   <script>
@@ -270,7 +306,7 @@ const timeline = document.getElementById("timeline");
 const story = document.getElementById("story");
 const lightbox = document.getElementById("lightbox");
 const stage = document.getElementById("lightbox-stage");
-titleEl.textContent = ALBUM.title || "Untitled album";
+titleEl.textContent = ALBUM.title || ALBUM.copy.untitled || "Untitled album";
 subEl.textContent = ALBUM.subtitle || "";
 
 const map = L.map("map", { scrollWheelZoom: false });
@@ -323,22 +359,22 @@ function showStop(index, fly) {
   if (fly) map.flyTo([stop.lat, stop.lon], Math.max(map.getZoom(), 14), { duration: 0.7 });
 
   const facts = (stop.highlights || []).map((fact, factIndex) =>
-    '<article class="fact tone-' + (factIndex % 2) + '"><h3>' + escapeText(fact.title || "Highlight") + "</h3><p>" + escapeText(fact.text) + "</p></article>"
+    '<article class="fact tone-' + (factIndex % 2) + '"><h3>' + escapeText(fact.title || ALBUM.copy.highlight) + "</h3><p>" + escapeText(fact.text) + "</p></article>"
   ).join("");
   const cards = (stop.media || []).map((item, mediaIndex) => {
     if (item.kind === "video" && item.embedded) {
-      return '<button type="button" data-media="' + mediaIndex + '"><video src="' + item.src + '" poster="' + (item.poster || "") + '" muted playsinline></video></button>';
+      return '<button type="button" data-media="' + mediaIndex + '"><video src="' + item.src + '" poster="' + (item.poster || "") + '" muted playsinline preload="none"></video></button>';
     }
     const src = item.kind === "video" ? (item.poster || item.src) : item.src;
-    const note = item.kind === "video" && !item.embedded ? '<div class="video-note">Video kept as a still so this file stays easy to share.</div>' : "";
-    return '<button type="button" data-media="' + mediaIndex + '"><img alt="" src="' + src + '" />' + note + "</button>";
+    const note = item.kind === "video" && !item.embedded ? '<div class="video-note">' + escapeText(ALBUM.copy.videoStill) + "</div>" : "";
+    return '<button type="button" data-media="' + mediaIndex + '"><img alt="" loading="lazy" decoding="async" src="' + src + '" />' + note + "</button>";
   }).join("");
 
   story.innerHTML =
     "<h2>" + escapeText(stop.name) + "</h2>" +
     '<p class="meta">' + escapeText(stop.placeLabel || "") + "</p>" +
     (stop.notes ? '<p class="notes">' + escapeText(stop.notes) + "</p>" : "") +
-    (facts ? '<div class="facts">' + facts + "</div>" : '<p class="empty">No location notes for this stop.</p>') +
+    (facts ? '<div class="facts">' + facts + "</div>" : '<p class="empty">' + escapeText(ALBUM.copy.noNotes) + "</p>") +
     '<div class="gallery">' + cards + "</div>";
 
   gallery = stop.media || [];

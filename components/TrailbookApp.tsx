@@ -5,26 +5,54 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clusterStops, stopTimeRange, unplacedMedia } from "@/lib/cluster";
 import { formatBytes, formatWhen } from "@/lib/geo";
 import {
+  copyFor,
+  isDefaultStopName,
+  isUntitledTitle,
+  LANGUAGE_LABELS,
+  LANGUAGES,
+  localeFor,
+  parseLanguage,
+  translatedDemoNote,
+  translatedSubtitle,
+  translatedTitle,
+} from "@/lib/i18n";
+import {
   buildStandaloneHtml,
   downloadHtml,
   estimateExport,
   mediaForStop,
 } from "@/lib/exportHtml";
-import { classifyFile, fileFromUrl, importMediaFile } from "@/lib/media";
-import { clearAlbum, loadAlbum, saveAlbum } from "@/lib/persist";
-import type { AlbumState, Highlight, MediaItem, Stop } from "@/lib/types";
+import {
+  fileFromUrl,
+  importMediaFile,
+  MAX_ALBUM_ITEMS,
+  mediaKind,
+  revokeMediaUrls,
+} from "@/lib/media";
+import { clearAlbum, loadAlbum, saveAlbumBlobs, saveAlbumMeta } from "@/lib/persist";
+import type { AlbumLanguage, AlbumState, Highlight, MediaItem, Stop } from "@/lib/types";
+
+function MapFallback() {
+  const language = typeof document === "undefined" ? "en" : parseLanguage(document.documentElement.lang);
+  return <div className="map-fallback">{copyFor(language).openingMap}</div>;
+}
 
 const AlbumMap = dynamic(() => import("./AlbumMap"), {
   ssr: false,
-  loading: () => <div className="map-fallback">Opening the map…</div>,
+  loading: () => <MapFallback />,
 });
 
-const EMPTY: AlbumState = {
-  title: "Untitled album",
-  subtitle: "",
-  media: [],
-  stops: [],
-};
+function emptyAlbum(language: AlbumLanguage = "en"): AlbumState {
+  return {
+    title: copyFor(language).untitled,
+    subtitle: "",
+    language,
+    media: [],
+    stops: [],
+  };
+}
+
+const EMPTY: AlbumState = emptyAlbum("en");
 
 async function fetchJsonRetry<T>(url: string, attempts = 3): Promise<T> {
   let lastError: unknown;
@@ -42,15 +70,33 @@ async function fetchJsonRetry<T>(url: string, attempts = 3): Promise<T> {
   throw lastError instanceof Error ? lastError : new Error("Lookup failed");
 }
 
-const DEMO_NOTES = [
-  "Climbed the vermilion gates before the path filled with visitors.",
-  "Lunch along the covered market street.",
-  "Lanterns coming on between the wooden houses.",
-  "The temple stage looking out over the hillside.",
-  "A quiet walk under the bamboo.",
-];
-
 type SearchHit = { label: string; lat: number; lon: number };
+
+function LanguagePicker({
+  language,
+  onChange,
+}: {
+  language: AlbumLanguage;
+  onChange: (language: AlbumLanguage) => void;
+}) {
+  const copy = copyFor(language);
+  return (
+    <label className="language-picker">
+      <span>{copy.language}</span>
+      <select
+        value={language}
+        aria-label={copy.language}
+        onChange={(event) => onChange(parseLanguage(event.target.value))}
+      >
+        {LANGUAGES.map((option) => (
+          <option key={option} value={option}>
+            {LANGUAGE_LABELS[option]}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 function emptyHighlights(): Highlight[] {
   return [
@@ -76,26 +122,54 @@ export default function TrailbookApp() {
   const [ready, setReady] = useState(false);
 
   const blobsRef = useRef(new Map<string, Blob>());
+  const thumbsRef = useRef(new Map<string, Blob>());
   const postersRef = useRef(new Map<string, Blob>());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const enrichingRef = useRef(new Set<string>());
+  const lookupCacheRef = useRef(
+    new Map<
+      string,
+      {
+        place: { name?: string; label?: string };
+        highlights: Highlight[];
+        placeOk: boolean;
+        factsOk: boolean;
+      }
+    >(),
+  );
   const albumRef = useRef(album);
+  const persistTimer = useRef<number | null>(null);
+  const enrichGen = useRef(0);
   albumRef.current = album;
+  const copy = copyFor(album.language);
+  const locale = localeFor(album.language);
+  const [galleryLimit, setGalleryLimit] = useState(36);
+  const [unplacedLimit, setUnplacedLimit] = useState(40);
 
   const unplaced = useMemo(() => unplacedMedia(album.media), [album.media]);
   const activeStop = album.stops.find((stop) => stop.id === activeStopId) ?? album.stops[0] ?? null;
   const activeMedia = activeStop ? mediaForStop(activeStop.mediaIds, album.media) : [];
 
   const persistSoon = useCallback((next: AlbumState) => {
-    void saveAlbum(next, blobsRef.current, postersRef.current).catch(() => {
-      // Persistence is best-effort; the album still works in this session.
-    });
+    if (persistTimer.current) window.clearTimeout(persistTimer.current);
+    persistTimer.current = window.setTimeout(() => {
+      void saveAlbumMeta(next).catch(() => {
+        // Persistence is best-effort; the album still works in this session.
+      });
+    }, 280);
+  }, []);
+
+  const persistBlobs = useCallback((media: MediaItem[]) => {
+    void saveAlbumBlobs(media, blobsRef.current, thumbsRef.current, postersRef.current).catch(
+      () => undefined,
+    );
   }, []);
 
   const applyAlbum = useCallback(
     (updater: (current: AlbumState) => AlbumState) => {
       setAlbum((current) => {
         const next = updater(current);
+        albumRef.current = next;
         persistSoon(next);
         return next;
       });
@@ -103,7 +177,14 @@ export default function TrailbookApp() {
     [persistSoon],
   );
 
+  const commitAlbum = useCallback((next: AlbumState) => {
+    albumRef.current = next;
+    setAlbum(next);
+  }, []);
+
   const enrichStops = useCallback(async (stops: Stop[]) => {
+    const language = albumRef.current.language;
+    const generation = enrichGen.current;
     const pending = stops.filter((stop) => {
       if (stop.factsStatus === "ready" || stop.factsStatus === "empty") return false;
       if (enrichingRef.current.has(stop.id)) return false;
@@ -112,25 +193,48 @@ export default function TrailbookApp() {
     });
 
     async function enrichOne(stop: Stop) {
-      setAlbum((current) => ({
-        ...current,
-        stops: current.stops.map((item) =>
-          item.id === stop.id ? { ...item, factsStatus: "loading" } : item,
-        ),
-      }));
+      try {
+      if (generation !== enrichGen.current || albumRef.current.language !== language) return;
+      setAlbum((current) => {
+        const next = {
+          ...current,
+          stops: current.stops.map((item) =>
+            item.id === stop.id ? { ...item, factsStatus: "loading" as const } : item,
+          ),
+        };
+        albumRef.current = next;
+        return next;
+      });
 
-      const placeResult = await fetchJsonRetry<{ name?: string; label?: string }>(
-        `/api/reverse?lat=${stop.lat}&lon=${stop.lon}`,
-      ).then(
-        (value) => ({ ok: true as const, value }),
-        () => ({ ok: false as const, value: { name: "", label: "" } }),
-      );
-      const factsResult = await fetchJsonRetry<{ highlights?: Highlight[] }>(
-        `/api/highlights?lat=${stop.lat}&lon=${stop.lon}`,
-      ).then(
-        (value) => ({ ok: true as const, value }),
-        () => ({ ok: false as const, value: { highlights: [] as Highlight[] } }),
-      );
+      const cacheKey = `${language}:${stop.lat.toFixed(4)}:${stop.lon.toFixed(4)}`;
+      const cached = lookupCacheRef.current.get(cacheKey);
+      const placeResult = cached
+        ? { ok: cached.placeOk, value: cached.place }
+        : await fetchJsonRetry<{ name?: string; label?: string }>(
+            `/api/reverse?lat=${stop.lat}&lon=${stop.lon}&lang=${language}`,
+          ).then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const, value: { name: "", label: "" } }),
+          );
+      const factsResult = cached
+        ? { ok: cached.factsOk, value: { highlights: cached.highlights } }
+        : await fetchJsonRetry<{ highlights?: Highlight[] }>(
+            `/api/highlights?lat=${stop.lat}&lon=${stop.lon}&lang=${language}`,
+          ).then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const, value: { highlights: [] as Highlight[] } }),
+          );
+      if (generation !== enrichGen.current || albumRef.current.language !== language) {
+        return;
+      }
+      if (!cached) {
+        lookupCacheRef.current.set(cacheKey, {
+          place: placeResult.value,
+          highlights: factsResult.value.highlights ?? [],
+          placeOk: placeResult.ok,
+          factsOk: factsResult.ok,
+        });
+      }
 
       const place = placeResult.value;
       const highlights = (factsResult.value.highlights ?? []).slice(0, 2);
@@ -163,10 +267,13 @@ export default function TrailbookApp() {
             } satisfies Stop;
           }),
         };
+        albumRef.current = next;
         persistSoon(next);
         return next;
       });
-      enrichingRef.current.delete(stop.id);
+      } finally {
+        if (generation === enrichGen.current) enrichingRef.current.delete(stop.id);
+      }
     }
 
     let cursor = 0;
@@ -182,20 +289,25 @@ export default function TrailbookApp() {
 
   const rebuild = useCallback(
     (media: MediaItem[], previous: Stop[], title?: string, subtitle?: string) => {
-      const stops = clusterStops(media, previous);
+      const stops = clusterStops(media, previous).map((stop, index) =>
+        stop.nameLocked || !isDefaultStopName(stop.name)
+          ? stop
+          : { ...stop, name: copyFor(albumRef.current.language).defaultStop(index + 1) },
+      );
       const next: AlbumState = {
         title: title ?? albumRef.current.title,
         subtitle: subtitle ?? albumRef.current.subtitle,
+        language: albumRef.current.language,
         media,
         stops,
       };
-      setAlbum(next);
+      commitAlbum(next);
       persistSoon(next);
       setActiveStopId((current) => stops.find((stop) => stop.id === current)?.id ?? stops[0]?.id ?? null);
       void enrichStops(stops);
       return next;
     },
-    [enrichStops, persistSoon],
+    [commitAlbum, enrichStops, persistSoon],
   );
 
   useEffect(() => {
@@ -204,12 +316,17 @@ export default function TrailbookApp() {
       try {
         const stored = await loadAlbum();
         if (cancelled || !stored) {
+          const language = parseLanguage(navigator.language.slice(0, 2));
+          commitAlbum(emptyAlbum(language));
+          document.documentElement.lang = language;
           setReady(true);
           return;
         }
         blobsRef.current = stored.blobs;
+        thumbsRef.current = stored.thumbs;
         postersRef.current = stored.posters;
-        setAlbum(stored.album);
+        commitAlbum(stored.album);
+        document.documentElement.lang = stored.album.language;
         setActiveStopId(stored.album.stops[0]?.id ?? null);
         void enrichStops(stored.album.stops);
       } catch {
@@ -221,7 +338,11 @@ export default function TrailbookApp() {
     return () => {
       cancelled = true;
     };
-  }, [enrichStops]);
+  }, [commitAlbum, enrichStops]);
+
+  useEffect(() => {
+    setGalleryLimit(36);
+  }, [activeStop?.id]);
 
   useEffect(() => {
     if (!status || busy || exporting) return;
@@ -243,28 +364,48 @@ export default function TrailbookApp() {
   }, [album, includeVideos]);
 
   async function ingestFiles(fileList: FileList | File[], demo = false) {
-    const files = Array.from(fileList);
-    if (!files.length) return;
+    const incoming = Array.from(fileList);
+    if (!incoming.length) return;
+    const room = demo ? MAX_ALBUM_ITEMS : Math.max(0, MAX_ALBUM_ITEMS - albumRef.current.media.length);
+    const files = incoming.slice(0, room);
+    const skipped = incoming.length - files.length;
+    const copyNow = copyFor(albumRef.current.language);
+    if (!files.length) {
+      setError(copyNow.albumFull);
+      return;
+    }
     setBusy(true);
     setError("");
     const imported: MediaItem[] = [];
     const problems: string[] = [];
+    const baseMedia = demo ? [] : albumRef.current.media;
 
     for (let index = 0; index < files.length; index += 1) {
       const file = files[index];
-      setStatus(`Reading ${index + 1} of ${files.length}: ${file.name}`);
-      if (!classifyFile(file)) {
-        problems.push(`${file.name} is not a supported photo or video.`);
+      setStatus(copyNow.reading(index + 1, files.length, file.name));
+      if (!(await mediaKind(file))) {
+        problems.push(copyNow.unsupported(file.name));
         continue;
       }
       try {
-        const result = await importMediaFile(file);
+        const result = await importMediaFile(
+          file,
+          baseMedia.length + imported.length + 1,
+          albumRef.current.language,
+        );
         blobsRef.current.set(result.item.id, result.blob);
+        if (result.thumbBlob) thumbsRef.current.set(result.item.id, result.thumbBlob);
         if (result.posterBlob) postersRef.current.set(result.item.id, result.posterBlob);
         imported.push(result.item);
       } catch (err) {
-        problems.push(err instanceof Error ? err.message : `Could not read ${file.name}`);
+        problems.push(err instanceof Error ? err.message : copyNow.readFailed(file.name));
       }
+      if (index % 12 === 11) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+    }
+    if (skipped) {
+      problems.push(copyNow.skipped(skipped));
     }
 
     if (demo) {
@@ -278,33 +419,37 @@ export default function TrailbookApp() {
     }
 
     const media = demo ? imported : [...albumRef.current.media, ...imported];
-    const title = demo ? "Kyoto Spring Walk" : albumRef.current.title === "Untitled album" && imported.length
-      ? "Photo album"
-      : albumRef.current.title;
-    const subtitle = demo
-      ? "A day from Fushimi Inari to the Arashiyama bamboo grove"
-      : albumRef.current.subtitle;
+    const title = demo
+      ? copyNow.demoTitle
+      : isUntitledTitle(albumRef.current.title) && imported.length
+        ? copyNow.photoAlbum
+        : albumRef.current.title;
+    const subtitle = demo ? copyNow.demoSubtitle : albumRef.current.subtitle;
     const next = rebuild(media, demo ? [] : albumRef.current.stops, title, subtitle);
-    if (demo) {
-      const withNotes = {
-        ...next,
-        stops: next.stops.map((stop, index) => ({
-          ...stop,
-          notes: DEMO_NOTES[index] ?? stop.notes,
-        })),
-      };
-      setAlbum(withNotes);
-      persistSoon(withNotes);
-    }
+    const saved = demo
+      ? {
+          ...next,
+          stops: next.stops.map((stop, index) => ({
+            ...stop,
+            notes: copyNow.demoNotes[index] ?? stop.notes,
+          })),
+        }
+      : next;
+    if (demo) commitAlbum(saved);
+    persistBlobs(saved.media);
+    persistSoon(saved);
     setBusy(false);
-    setStatus(imported.length ? `Added ${imported.length} item${imported.length === 1 ? "" : "s"}.` : "");
-    if (problems.length) setError(problems.join(" "));
+    setStatus(imported.length ? copyNow.added(imported.length) : "");
+    if (problems.length === 1) setError(problems[0]);
+    else if (problems.length) {
+      setError(copyNow.filesFailed(problems.length, problems.slice(0, 3).join(" ")));
+    }
   }
 
   async function loadDemo() {
     setBusy(true);
     setError("");
-    setStatus("Loading the Kyoto demo trip…");
+    setStatus(copyFor(albumRef.current.language).loadingDemo);
     try {
       await clearCurrent(false);
       const manifest = (await fetch("/demo/manifest.json").then((res) => res.json())) as {
@@ -318,21 +463,22 @@ export default function TrailbookApp() {
       await ingestFiles(files, true);
     } catch (err) {
       setBusy(false);
-      setError(err instanceof Error ? err.message : "Could not load the demo trip.");
+      setError(err instanceof Error ? err.message : copyFor(albumRef.current.language).demoFailed);
     }
   }
 
   async function clearCurrent(resetMessage = true) {
-    for (const item of albumRef.current.media) {
-      URL.revokeObjectURL(item.previewUrl);
-      if (item.posterUrl) URL.revokeObjectURL(item.posterUrl);
-    }
+    if (persistTimer.current) window.clearTimeout(persistTimer.current);
+    for (const item of albumRef.current.media) revokeMediaUrls(item);
     blobsRef.current.clear();
+    thumbsRef.current.clear();
     postersRef.current.clear();
-    setAlbum(EMPTY);
+    lookupCacheRef.current.clear();
+    commitAlbum(emptyAlbum(albumRef.current.language));
     setActiveStopId(null);
     setPlacingId(null);
     setEstimate(null);
+    setHits([]);
     await clearAlbum().catch(() => undefined);
     if (resetMessage) {
       setStatus("");
@@ -347,20 +493,64 @@ export default function TrailbookApp() {
     );
     setPlacingId(null);
     rebuild(media, albumRef.current.stops);
-    setStatus("Location saved.");
+    setStatus(copyFor(albumRef.current.language).locationSaved);
   }
 
   async function runSearch() {
     const query = search.trim();
     if (query.length < 2) return;
-    setStatus("Searching places…");
+    const copyNow = copyFor(albumRef.current.language);
+    setStatus(copyNow.searching);
     try {
-      const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+      const response = await fetch(
+        `/api/search?q=${encodeURIComponent(query)}&lang=${albumRef.current.language}`,
+      );
       const data = (await response.json()) as { results?: SearchHit[] };
       setHits(data.results ?? []);
-      setStatus(data.results?.length ? "" : "No places found.");
+      setStatus(data.results?.length ? "" : copyNow.noPlaces);
     } catch {
-      setError("Place search is unavailable right now.");
+      setError(copyNow.searchUnavailable);
+    }
+  }
+
+  function changeLanguage(language: AlbumLanguage) {
+    if (language === albumRef.current.language) return;
+    enrichGen.current += 1;
+    enrichingRef.current.clear();
+    lookupCacheRef.current.clear();
+    const nextCopy = copyFor(language);
+    const current = albumRef.current;
+    const next: AlbumState = {
+      ...current,
+      language,
+      title: translatedTitle(current.title, language),
+      subtitle: translatedSubtitle(current.subtitle, language),
+      stops: current.stops.map((stop, index) => {
+        const refreshName = !stop.nameLocked;
+        const refreshFacts = !stop.highlightsLocked;
+        return {
+          ...stop,
+          name: refreshName ? nextCopy.defaultStop(index + 1) : stop.name,
+          placeLabel: refreshName ? "" : stop.placeLabel,
+          highlights: refreshFacts ? emptyHighlights() : stop.highlights,
+          notes: translatedDemoNote(stop.notes, language),
+          factsStatus: refreshName || refreshFacts ? "idle" : stop.factsStatus,
+        };
+      }),
+    };
+    document.documentElement.lang = language;
+    setHits([]);
+    commitAlbum(next);
+    persistSoon(next);
+    if (next.stops.length) {
+      void enrichStops(next.stops).then(() => {
+        const unfinished = albumRef.current.stops.filter(
+          (stop) => stop.factsStatus === "idle" || stop.factsStatus === "loading",
+        );
+        if (unfinished.length && albumRef.current.language === language) {
+          void enrichStops(unfinished.map((stop) => ({ ...stop, factsStatus: "idle" })));
+        }
+      });
     }
   }
 
@@ -385,7 +575,7 @@ export default function TrailbookApp() {
 
   async function exportAlbum() {
     if (!album.stops.length) {
-      setError("Add at least one located photo before exporting.");
+      setError(copyFor(albumRef.current.language).exportNeedsPlace);
       return;
     }
     setExporting(true);
@@ -394,13 +584,17 @@ export default function TrailbookApp() {
       const failed = albumRef.current.stops.filter((stop) => stop.factsStatus === "error");
       if (failed.length) await enrichStops(failed);
       const waitingSince = Date.now();
+      const waitMs = Math.min(180000, 30000 + albumRef.current.stops.length * 800);
       while (
         albumRef.current.stops.some(
           (stop) => stop.factsStatus === "idle" || stop.factsStatus === "loading",
         ) &&
-        Date.now() - waitingSince < 60000
+        Date.now() - waitingSince < waitMs
       ) {
-        setStatus("Waiting for place notes…");
+        const remaining = albumRef.current.stops.filter(
+          (stop) => stop.factsStatus === "idle" || stop.factsStatus === "loading",
+        ).length;
+        setStatus(copyFor(albumRef.current.language).waitingNotes(remaining));
         await new Promise((resolve) => window.setTimeout(resolve, 250));
       }
       const result = await buildStandaloneHtml(
@@ -412,9 +606,9 @@ export default function TrailbookApp() {
       );
       downloadHtml(result.html, result.filename);
       setEstimate(result.bytes);
-      setStatus(`Downloaded ${result.filename} · ${formatBytes(result.bytes)}`);
+      setStatus(copyFor(albumRef.current.language).downloaded(result.filename, formatBytes(result.bytes)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Export failed.");
+      setError(err instanceof Error ? err.message : copyFor(albumRef.current.language).exportFailed);
     } finally {
       setExporting(false);
     }
@@ -425,7 +619,7 @@ export default function TrailbookApp() {
     : null;
 
   if (!ready) {
-    return <div className="boot">Opening Trailbook…</div>;
+    return <div className="boot">{copy.opening}</div>;
   }
 
   return (
@@ -446,12 +640,12 @@ export default function TrailbookApp() {
         <div>
           <div className="brand-row">
             <p className="eyebrow">Trailbook</p>
-            <span className="stamp">Travel journal</span>
+            <span className="stamp">{copy.travelJournal}</span>
           </div>
           <input
             className="title-input"
             value={album.title}
-            aria-label="Album title"
+            aria-label={copy.albumTitle}
             onChange={(event) =>
               applyAlbum((current) => ({ ...current, title: event.target.value }))
             }
@@ -459,8 +653,8 @@ export default function TrailbookApp() {
           <textarea
             className="subtitle-input"
             value={album.subtitle}
-            placeholder="A short line about the trip"
-            aria-label="Album subtitle"
+            placeholder={copy.subtitlePlaceholder}
+            aria-label={copy.albumSubtitle}
             rows={2}
             onChange={(event) =>
               applyAlbum((current) => ({ ...current, subtitle: event.target.value }))
@@ -468,11 +662,12 @@ export default function TrailbookApp() {
           />
         </div>
         <div className="top-actions">
+          <LanguagePicker language={album.language} onChange={changeLanguage} />
           <button type="button" className="ghost" onClick={() => fileInputRef.current?.click()}>
-            Add photos
+            {copy.addPhotos}
           </button>
           <button type="button" className="ghost" onClick={() => void loadDemo()} disabled={busy}>
-            Load Demo Trip
+            {copy.loadDemo}
           </button>
           <button
             type="button"
@@ -480,7 +675,7 @@ export default function TrailbookApp() {
             onClick={() => void exportAlbum()}
             disabled={exporting || !album.stops.length}
           >
-            Export Shareable HTML
+            {copy.exportHtml}
           </button>
         </div>
       </header>
@@ -501,23 +696,21 @@ export default function TrailbookApp() {
         <section className="empty">
           <div className="dropcard">
             <div className="brand-row">
-              <p className="eyebrow">Photo album from the places you walked</p>
-              <span className="stamp">Postcard</span>
+              <p className="eyebrow">{copy.emptyEyebrow}</p>
+              <span className="stamp">{copy.postcard}</span>
             </div>
-            <h1>Drop a trip onto the map.</h1>
-            <p>
-              Add geotagged photos and short clips. Trailbook reads the location and time,
-              gathers nearby shots into stops, and writes a page you can send.
-            </p>
+            <h1>{copy.emptyTitle}</h1>
+            <p>{copy.emptyBody}</p>
             <div className="empty-actions">
+              <LanguagePicker language={album.language} onChange={changeLanguage} />
               <button type="button" className="primary" onClick={() => fileInputRef.current?.click()}>
-                Choose photos
+                {copy.choosePhotos}
               </button>
               <button type="button" className="ghost" onClick={() => void loadDemo()} disabled={busy}>
-                Load Demo Trip
+                {copy.loadDemo}
               </button>
             </div>
-            <p className="hint">JPEG, PNG, WebP, HEIC if this browser can convert it, plus short MP4 or WebM clips.</p>
+            <p className="hint">{copy.emptyHint}</p>
           </div>
         </section>
       ) : (
@@ -531,7 +724,7 @@ export default function TrailbookApp() {
               onMapClick={assignLocation}
             />
             {placingId ? (
-              <p className="map-banner">Tap the map to place this photo, or search for a place.</p>
+              <p className="map-banner">{copy.mapBanner}</p>
             ) : null}
           </section>
 
@@ -543,19 +736,21 @@ export default function TrailbookApp() {
                   checked={includeVideos}
                   onChange={(event) => setIncludeVideos(event.target.checked)}
                 />
-                Embed short videos
+                {copy.embedVideos}
               </label>
               <span>
-                {estimate != null ? `Estimated export ${formatBytes(estimate)}` : "Estimating export size…"}
+                {copy.items(album.media.length)}
+                {album.stops.length ? ` · ${copy.stops(album.stops.length)}` : ""}
+                {estimate != null ? ` · ${copy.aboutSize(formatBytes(estimate))}` : ""}
               </span>
             </div>
 
             {unplaced.length ? (
               <section className="unplaced">
-                <h2>Needs a place</h2>
-                <p>These shots have no GPS. Choose one, then tap the map or search.</p>
+                <h2>{copy.needsPlace}</h2>
+                <p>{copy.needsPlaceBody}</p>
                 <div className="unplaced-list">
-                  {unplaced.map((item) => (
+                  {unplaced.slice(0, unplacedLimit).map((item) => (
                     <button
                       key={item.id}
                       type="button"
@@ -566,17 +761,22 @@ export default function TrailbookApp() {
                     </button>
                   ))}
                 </div>
+                {unplaced.length > unplacedLimit ? (
+                  <button type="button" className="text-button" onClick={() => setUnplacedLimit((count) => count + 40)}>
+                    {copy.showMoreUnplaced(unplaced.length - unplacedLimit)}
+                  </button>
+                ) : null}
                 <div className="search-row">
                   <input
                     value={search}
-                    placeholder="Search a place name"
+                    placeholder={copy.searchPlace}
                     onChange={(event) => setSearch(event.target.value)}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") void runSearch();
                     }}
                   />
                   <button type="button" className="ghost" onClick={() => void runSearch()}>
-                    Search
+                    {copy.search}
                   </button>
                 </div>
                 {hits.length ? (
@@ -606,7 +806,7 @@ export default function TrailbookApp() {
                                   : stop,
                               ),
                             };
-                            setAlbum(named);
+                            commitAlbum(named);
                             persistSoon(named);
                           }}
                         >
@@ -619,7 +819,7 @@ export default function TrailbookApp() {
               </section>
             ) : null}
 
-            <nav className="timeline" aria-label="Trip stops">
+            <nav className="timeline" aria-label={copy.tripStops}>
               {album.stops.map((stop, index) => (
                 <button
                   key={stop.id}
@@ -636,11 +836,11 @@ export default function TrailbookApp() {
             {activeStop ? (
               <article className="stop-card">
                 <p className="eyebrow">
-                  Stop {album.stops.findIndex((stop) => stop.id === activeStop.id) + 1} ·{" "}
-                  {stopTimeRange(activeStop, album.media)}
+                  {copy.stop} {album.stops.findIndex((stop) => stop.id === activeStop.id) + 1} ·{" "}
+                  {stopTimeRange(activeStop, album.media, locale, copy.timeUnknown)}
                 </p>
                 <label className="field">
-                  Stop name
+                  {copy.stopName}
                   <input
                     value={activeStop.name}
                     onChange={(event) =>
@@ -648,26 +848,26 @@ export default function TrailbookApp() {
                     }
                   />
                 </label>
-                <p className="place-label">{activeStop.placeLabel || "Looking up this place…"}</p>
+                <p className="place-label">{activeStop.placeLabel || copy.lookingUp}</p>
                 <label className="field">
-                  What happened
+                  {copy.whatHappened}
                   <textarea
                     rows={3}
                     value={activeStop.notes}
-                    placeholder="A sentence about this stop"
+                    placeholder={copy.notesPlaceholder}
                     onChange={(event) => updateStop(activeStop.id, { notes: event.target.value })}
                   />
                 </label>
 
                 <div className="facts">
-                  <h3>Location highlights</h3>
-                  {activeStop.factsStatus === "loading" ? <p>Gathering a couple of notes…</p> : null}
+                  <h3>{copy.highlights}</h3>
+                  {activeStop.factsStatus === "loading" ? <p>{copy.gathering}</p> : null}
                   {activeStop.factsStatus === "empty" ? (
-                    <p>No nearby write-up turned up. You can add your own.</p>
+                    <p>{copy.noWriteup}</p>
                   ) : null}
                   {activeStop.factsStatus === "error" ? (
                     <p>
-                      Place notes could not be loaded.{" "}
+                      {copy.notesFailed}{" "}
                       <button
                         type="button"
                         className="text-button"
@@ -676,7 +876,7 @@ export default function TrailbookApp() {
                           void enrichStops([{ ...activeStop, factsStatus: "idle" }]);
                         }}
                       >
-                        Try again
+                        {copy.tryAgain}
                       </button>
                     </p>
                   ) : null}
@@ -686,7 +886,7 @@ export default function TrailbookApp() {
                       <div className={`fact-edit tone-${index}`} key={index}>
                         <input
                           value={fact.title}
-                          placeholder={`Highlight ${index + 1} title`}
+                          placeholder={copy.highlightTitle(index + 1)}
                           onChange={(event) =>
                             updateHighlight(activeStop.id, index, { title: event.target.value })
                           }
@@ -694,7 +894,7 @@ export default function TrailbookApp() {
                         <textarea
                           rows={3}
                           value={fact.text}
-                          placeholder="A short interesting fact"
+                          placeholder={copy.highlightFact}
                           onChange={(event) =>
                             updateHighlight(activeStop.id, index, { text: event.target.value })
                           }
@@ -705,7 +905,7 @@ export default function TrailbookApp() {
                 </div>
 
                 <div className="gallery">
-                  {activeMedia.map((item, index) => (
+                  {activeMedia.slice(0, galleryLimit).map((item, index) => (
                     <button
                       key={item.id}
                       type="button"
@@ -716,26 +916,32 @@ export default function TrailbookApp() {
                     >
                       {item.kind === "video" ? (
                         <video
-                          src={item.previewUrl}
+                          src={item.displayUrl || item.previewUrl}
                           poster={item.posterUrl}
                           muted
                           playsInline
+                          preload="none"
                         />
                       ) : (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img src={item.previewUrl} alt={item.name} />
+                        <img src={item.previewUrl} alt={item.name} loading="lazy" decoding="async" />
                       )}
-                      <span>{formatWhen(item.takenAt)}</span>
+                      <span>{formatWhen(item.takenAt, locale, copy.timeUnknown)}</span>
                     </button>
                   ))}
                 </div>
+                {activeMedia.length > galleryLimit ? (
+                  <button type="button" className="text-button" onClick={() => setGalleryLimit((count) => count + 36)}>
+                    {copy.showMorePhotos(activeMedia.length - galleryLimit)}
+                  </button>
+                ) : null}
               </article>
             ) : (
-              <p className="hint">Place the remaining photos to draw the route.</p>
+              <p className="hint">{copy.placeRemaining}</p>
             )}
 
             <button type="button" className="text-button" onClick={() => void clearCurrent()}>
-              Start a new album
+              {copy.newAlbum}
             </button>
           </aside>
         </div>
@@ -743,14 +949,14 @@ export default function TrailbookApp() {
 
       {(status || error || busy) && (
         <div className="toast" role="status">
-          {error || status || "Working…"}
+          {error || status || copy.working}
         </div>
       )}
 
       {lightbox && lightboxItem ? (
         <div className="lightbox" role="dialog" aria-modal="true">
           <button type="button" className="close" onClick={() => setLightbox(null)}>
-            Close
+            {copy.close}
           </button>
           <button
             type="button"
@@ -770,10 +976,10 @@ export default function TrailbookApp() {
           </button>
           <div className="lightbox-stage">
             {lightboxItem.kind === "video" ? (
-              <video src={lightboxItem.previewUrl} poster={lightboxItem.posterUrl} controls playsInline />
+              <video src={lightboxItem.displayUrl || lightboxItem.previewUrl} poster={lightboxItem.posterUrl} controls playsInline />
             ) : (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={lightboxItem.previewUrl} alt={lightboxItem.name} />
+              <img src={lightboxItem.displayUrl || lightboxItem.previewUrl} alt={lightboxItem.name} />
             )}
           </div>
           <button

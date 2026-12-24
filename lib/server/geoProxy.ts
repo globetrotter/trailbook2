@@ -14,7 +14,7 @@ export function clientKey(request: Request): string {
   return forwarded?.split(",")[0]?.trim() || "local";
 }
 
-export function allowRequest(key: string, limit = 80): boolean {
+export function allowRequest(key: string, limit = 800): boolean {
   const now = Date.now();
   const current = hits.get(key);
   if (!current || now > current.reset) {
@@ -48,12 +48,12 @@ export function writeCache(key: string, value: unknown, ttlMs = 1000 * 60 * 60 *
   cache.set(key, { value, expires: Date.now() + ttlMs });
 }
 
-async function fetchJson(url: string): Promise<unknown> {
+async function fetchJson(url: string, language = "en"): Promise<unknown> {
   const response = await fetch(url, {
     headers: {
       "User-Agent": UA,
       Accept: "application/json",
-      "Accept-Language": "en",
+      "Accept-Language": language,
     },
     signal: AbortSignal.timeout(8000),
     cache: "no-store",
@@ -64,7 +64,7 @@ async function fetchJson(url: string): Promise<unknown> {
       headers: {
         "User-Agent": UA,
         Accept: "application/json",
-        "Accept-Language": "en",
+        "Accept-Language": language,
       },
       signal: AbortSignal.timeout(8000),
       cache: "no-store",
@@ -78,12 +78,16 @@ async function fetchJson(url: string): Promise<unknown> {
   return response.json();
 }
 
-export function nominatimJson(url: string): Promise<unknown> {
+function isUpstreamError(data: unknown): boolean {
+  return Boolean(data && typeof data === "object" && "error" in data);
+}
+
+export function nominatimJson(url: string, language = "en"): Promise<unknown> {
   const run = nominatimChain.then(async () => {
     const wait = Math.max(0, 1100 - (Date.now() - lastNominatim));
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
     lastNominatim = Date.now();
-    return fetchJson(url);
+    return fetchJson(url, language);
   });
   nominatimChain = run.then(
     () => undefined,
@@ -95,12 +99,25 @@ export function nominatimJson(url: string): Promise<unknown> {
 let wikiChain: Promise<unknown> = Promise.resolve();
 let lastWiki = 0;
 
-export function wikiJson(url: string): Promise<unknown> {
+export function wikiJson(url: string, language = "en"): Promise<unknown> {
   const run = wikiChain.then(async () => {
-    const wait = Math.max(0, 220 - (Date.now() - lastWiki));
-    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-    lastWiki = Date.now();
-    return fetchJson(url);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const wait = Math.max(0, 220 - (Date.now() - lastWiki));
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+      lastWiki = Date.now();
+      try {
+        const data = await fetchJson(url, language);
+        if (isUpstreamError(data)) {
+          throw new Error("Wikipedia unavailable");
+        }
+        return data;
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("Wikipedia unavailable");
   });
   wikiChain = run.then(
     () => undefined,

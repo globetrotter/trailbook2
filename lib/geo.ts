@@ -15,11 +15,11 @@ export function haversineMeters(
   return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-export function formatWhen(iso: string | null): string {
-  if (!iso) return "Time unknown";
+export function formatWhen(iso: string | null, locale = "en", unknown = "Time unknown"): string {
+  if (!iso) return unknown;
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "Time unknown";
-  return new Intl.DateTimeFormat("en", {
+  if (Number.isNaN(date.getTime())) return unknown;
+  return new Intl.DateTimeFormat(locale, {
     month: "short",
     day: "numeric",
     hour: "numeric",

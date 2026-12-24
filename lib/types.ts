@@ -1,3 +1,5 @@
+export type AlbumLanguage = "en" | "de" | "hu";
+
 export type MediaKind = "photo" | "video";
 
 export type GpsSource = "exif" | "user" | "demo";
@@ -8,6 +10,7 @@ export type MediaItem = {
   name: string;
   mime: string;
   previewUrl: string;
+  displayUrl: string;
   posterUrl?: string;
   takenAt: string | null;
   lat: number | null;
@@ -42,6 +45,7 @@ export type Stop = {
 export type AlbumState = {
   title: string;
   subtitle: string;
+  language: AlbumLanguage;
   media: MediaItem[];
   stops: Stop[];
 };
