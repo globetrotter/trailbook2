@@ -96,7 +96,7 @@ export async function GET(request: NextRequest) {
   try {
     const highlights = await collect(coords.lat, coords.lon);
     const payload = { highlights };
-    writeCache(cacheKey, payload);
+    if (highlights.length) writeCache(cacheKey, payload, highlights.length >= 2 ? undefined : 1000 * 60 * 10);
     return NextResponse.json(payload);
   } catch {
     return NextResponse.json({ highlights: [], error: "Highlights unavailable" }, { status: 502 });

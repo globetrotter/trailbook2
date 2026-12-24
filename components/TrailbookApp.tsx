@@ -26,10 +26,6 @@ const EMPTY: AlbumState = {
   stops: [],
 };
 
-function isGenericPlaceName(name: string): boolean {
-  return !name.trim() || /\b(hall|building|gate|worship|tower|unnamed place)\b/i.test(name);
-}
-
 async function fetchJsonRetry<T>(url: string, attempts = 3): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -108,69 +104,80 @@ export default function TrailbookApp() {
   );
 
   const enrichStops = useCallback(async (stops: Stop[]) => {
-    for (const stop of stops) {
-      if (stop.factsStatus === "ready" || stop.factsStatus === "empty") continue;
-      if (enrichingRef.current.has(stop.id)) continue;
+    const pending = stops.filter((stop) => {
+      if (stop.factsStatus === "ready" || stop.factsStatus === "empty") return false;
+      if (enrichingRef.current.has(stop.id)) return false;
       enrichingRef.current.add(stop.id);
+      return true;
+    });
+
+    async function enrichOne(stop: Stop) {
       setAlbum((current) => ({
         ...current,
         stops: current.stops.map((item) =>
           item.id === stop.id ? { ...item, factsStatus: "loading" } : item,
         ),
       }));
-      try {
-        const [place, facts] = await Promise.all([
-          fetchJsonRetry<{ name?: string; label?: string }>(
-            `/api/reverse?lat=${stop.lat}&lon=${stop.lon}`,
-          ),
-          fetchJsonRetry<{ highlights?: Highlight[] }>(
-            `/api/highlights?lat=${stop.lat}&lon=${stop.lon}`,
-          ),
-        ]);
-        const highlights = (facts.highlights ?? []).slice(0, 2);
-        while (highlights.length < 2) highlights.push({ title: "", text: "" });
 
-        setAlbum((current) => {
-          const next = {
-            ...current,
-            stops: current.stops.map((item) => {
-              if (item.id !== stop.id) return item;
-              const landmark = highlights.find((fact) => fact.title)?.title;
-              const nearby = highlights.find(
-                (fact) => fact.title && typeof fact.dist === "number" && fact.dist <= 120,
-              )?.title;
-              const lookedUp = place.name || "";
-              const chosen = nearby
-                ? nearby
-                : landmark && isGenericPlaceName(lookedUp)
-                  ? landmark
-                  : lookedUp || landmark || item.name;
-              return {
-                ...item,
-                name: item.nameLocked ? item.name : chosen,
-                placeLabel:
-                  item.nameLocked && item.placeLabel
-                    ? item.placeLabel
-                    : place.label || place.name || item.placeLabel,
-                highlights: item.highlightsLocked ? item.highlights : highlights,
-                factsStatus: highlights.some((fact) => fact.text) ? "ready" : "empty",
-              } satisfies Stop;
-            }),
-          };
-          persistSoon(next);
-          return next;
-        });
-      } catch {
-        setAlbum((current) => ({
+      const placeResult = await fetchJsonRetry<{ name?: string; label?: string }>(
+        `/api/reverse?lat=${stop.lat}&lon=${stop.lon}`,
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        () => ({ ok: false as const, value: { name: "", label: "" } }),
+      );
+      const factsResult = await fetchJsonRetry<{ highlights?: Highlight[] }>(
+        `/api/highlights?lat=${stop.lat}&lon=${stop.lon}`,
+      ).then(
+        (value) => ({ ok: true as const, value }),
+        () => ({ ok: false as const, value: { highlights: [] as Highlight[] } }),
+      );
+
+      const place = placeResult.value;
+      const highlights = (factsResult.value.highlights ?? []).slice(0, 2);
+      while (highlights.length < 2) highlights.push({ title: "", text: "" });
+
+      setAlbum((current) => {
+        const next = {
           ...current,
-          stops: current.stops.map((item) =>
-            item.id === stop.id ? { ...item, factsStatus: "error" } : item,
-          ),
-        }));
-      } finally {
-        enrichingRef.current.delete(stop.id);
+          stops: current.stops.map((item) => {
+            if (item.id !== stop.id) return item;
+            const nearby = highlights.find(
+              (fact) => fact.title && typeof fact.dist === "number" && fact.dist <= 200,
+            )?.title;
+            const lookedUp = place.name || "";
+            const chosen = nearby || lookedUp || item.name;
+            const factsStatus = factsResult.ok
+              ? highlights.some((fact) => fact.text)
+                ? "ready"
+                : "empty"
+              : "error";
+            return {
+              ...item,
+              name: item.nameLocked ? item.name : chosen,
+              placeLabel:
+                item.nameLocked && item.placeLabel
+                  ? item.placeLabel
+                  : place.label || place.name || item.placeLabel,
+              highlights: item.highlightsLocked || !factsResult.ok ? item.highlights : highlights,
+              factsStatus,
+            } satisfies Stop;
+          }),
+        };
+        persistSoon(next);
+        return next;
+      });
+      enrichingRef.current.delete(stop.id);
+    }
+
+    let cursor = 0;
+    async function worker() {
+      while (cursor < pending.length) {
+        const stop = pending[cursor];
+        cursor += 1;
+        await enrichOne(stop);
       }
     }
+    await Promise.all([worker(), worker()]);
   }, [persistSoon]);
 
   const rebuild = useCallback(
@@ -384,8 +391,20 @@ export default function TrailbookApp() {
     setExporting(true);
     setError("");
     try {
+      const failed = albumRef.current.stops.filter((stop) => stop.factsStatus === "error");
+      if (failed.length) await enrichStops(failed);
+      const waitingSince = Date.now();
+      while (
+        albumRef.current.stops.some(
+          (stop) => stop.factsStatus === "idle" || stop.factsStatus === "loading",
+        ) &&
+        Date.now() - waitingSince < 60000
+      ) {
+        setStatus("Waiting for place notes…");
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+      }
       const result = await buildStandaloneHtml(
-        album,
+        albumRef.current,
         blobsRef.current,
         postersRef.current,
         { includeVideos },
