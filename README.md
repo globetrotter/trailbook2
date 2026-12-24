@@ -1,6 +1,6 @@
-# Waymark
+# Trailbook
 
-Waymark turns geotagged photos and short videos into an interactive trip album. It reads EXIF location and time, clusters nearby shots into stops, looks up a place name and a couple of local highlights, and exports one shareable HTML page.
+Trailbook turns geotagged photos and short videos into an interactive trip album. It reads EXIF location and time, clusters nearby shots into stops, looks up a place name and a couple of local highlights, and exports one shareable HTML page.
 
 ## Run locally
 

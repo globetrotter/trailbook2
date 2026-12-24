@@ -63,7 +63,7 @@ function emptyHighlights(): Highlight[] {
   ];
 }
 
-export default function WaymarkApp() {
+export default function TrailbookApp() {
   const [album, setAlbum] = useState<AlbumState>(EMPTY);
   const [activeStopId, setActiveStopId] = useState<string | null>(null);
   const [placingId, setPlacingId] = useState<string | null>(null);
@@ -406,7 +406,7 @@ export default function WaymarkApp() {
     : null;
 
   if (!ready) {
-    return <div className="boot">Opening Waymark…</div>;
+    return <div className="boot">Opening Trailbook…</div>;
   }
 
   return (
@@ -425,7 +425,10 @@ export default function WaymarkApp() {
     >
       <header className="topbar">
         <div>
-          <p className="eyebrow">Waymark</p>
+          <div className="brand-row">
+            <p className="eyebrow">Trailbook</p>
+            <span className="stamp">Travel journal</span>
+          </div>
           <input
             className="title-input"
             value={album.title}
@@ -478,10 +481,13 @@ export default function WaymarkApp() {
       {!album.media.length ? (
         <section className="empty">
           <div className="dropcard">
-            <p className="eyebrow">Photo album from the places you walked</p>
+            <div className="brand-row">
+              <p className="eyebrow">Photo album from the places you walked</p>
+              <span className="stamp">Postcard</span>
+            </div>
             <h1>Drop a trip onto the map.</h1>
             <p>
-              Add geotagged photos and short clips. Waymark reads the location and time,
+              Add geotagged photos and short clips. Trailbook reads the location and time,
               gathers nearby shots into stops, and writes a page you can send.
             </p>
             <div className="empty-actions">
@@ -658,7 +664,7 @@ export default function WaymarkApp() {
                   {[0, 1].map((index) => {
                     const fact = activeStop.highlights[index] ?? { title: "", text: "" };
                     return (
-                      <div className="fact-edit" key={index}>
+                      <div className={`fact-edit tone-${index}`} key={index}>
                         <input
                           value={fact.title}
                           placeholder={`Highlight ${index + 1} title`}

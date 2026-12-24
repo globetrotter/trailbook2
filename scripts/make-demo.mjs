@@ -154,8 +154,8 @@ for (const shot of shots) {
     .toBuffer();
   const exifObj = {
     "0th": {
-      [piexif.ImageIFD.Make]: "Waymark Demo",
-      [piexif.ImageIFD.Software]: "Waymark",
+      [piexif.ImageIFD.Make]: "Trailbook Demo",
+      [piexif.ImageIFD.Software]: "Trailbook",
     },
     Exif: {
       [piexif.ExifIFD.DateTimeOriginal]: shot.when,

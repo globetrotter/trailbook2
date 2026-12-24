@@ -13,8 +13,8 @@ const sourceSans = Source_Sans_3({
 });
 
 export const metadata: Metadata = {
-  title: "Waymark",
-  description: "Turn geotagged photos into a mapped story you can share as one HTML page.",
+  title: "Trailbook",
+  description: "Trailbook turns geotagged photos into a mapped story you can share as one HTML page.",
 };
 
 export default function RootLayout({

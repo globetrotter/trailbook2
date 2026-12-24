@@ -1,5 +1,5 @@
-import WaymarkApp from "@/components/WaymarkApp";
+import TrailbookApp from "@/components/TrailbookApp";
 
 export default function Home() {
-  return <WaymarkApp />;
+  return <TrailbookApp />;
 }

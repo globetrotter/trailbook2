@@ -1,5 +1,5 @@
 const UA =
-  "WaymarkPhotoAlbum/1.0 (interactive photo album; educational demo)";
+  "TrailbookPhotoAlbum/1.0 (interactive photo album; educational demo)";
 
 type CacheEntry = { expires: number; value: unknown };
 

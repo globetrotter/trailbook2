@@ -1,6 +1,6 @@
 import type { AlbumState, MediaItem } from "./types";
 
-const DB_NAME = "waymark-album";
+const DB_NAME = "trailbook-album";
 const DB_VERSION = 1;
 
 type StoredMedia = Omit<MediaItem, "previewUrl" | "posterUrl">;

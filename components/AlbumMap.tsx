@@ -16,8 +16,8 @@ type AlbumMapProps = {
 
 function pinIcon(index: number, active: boolean) {
   return L.divIcon({
-    className: "waymark-pin-wrap",
-    html: `<div class="waymark-pin${active ? " is-active" : ""}">${index + 1}</div>`,
+    className: "trailbook-pin-wrap",
+    html: `<div class="trailbook-pin tone-${index % 5}${active ? " is-active" : ""}">${index + 1}</div>`,
     iconSize: [32, 32],
     iconAnchor: [16, 16],
   });
@@ -102,7 +102,9 @@ export default function AlbumMap({
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      {line.length > 1 ? <Polyline positions={line} pathOptions={{ color: "#b5522a", weight: 3 }} /> : null}
+      {line.length > 1 ? (
+        <Polyline positions={line} pathOptions={{ color: "#c4512c", weight: 4, opacity: 0.9 }} />
+      ) : null}
       {stops.map((stop, index) => (
         <Marker
           key={stop.id}
